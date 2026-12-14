@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stereo Madness Piano</title>
+<style>
+  * { box-sizing: border-box; margin: 0; }
+  body { height: 100dvh; display: flex; flex-direction: column; background: #0a1250; color: #fff; font: 700 16px/1.3 system-ui, sans-serif; user-select: none; overflow: hidden; }
+  header { display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center; padding: 8px 12px; background: #060b33; }
+  h1 { font-size: 20px; color: #8dff3a; text-transform: uppercase; letter-spacing: 1px; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; }
+  header button, #overlay button { font: inherit; color: #fff; background: #1d2f9e; border: 2px solid #4a63ff; border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button[aria-pressed=true] { background: #8dff3a; border-color: #fff; color: #06210a; }
+  #tip { padding: 6px 12px; background: #0d1a6b; min-height: 33px; }
+  main { position: relative; flex: 1; min-height: 160px; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #overlay { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 14px; text-align: center; background: #060b33cc; padding: 16px; }
+  #overlay[hidden] { display: none; }
+  #overlay h2 { font-size: clamp(26px, 5vw, 48px); color: #ffe14a; }
+  #overlay button { font-size: 24px; padding: 12px 28px; background: #1f9e2c; border-color: #8dff3a; }
+  #piano { position: relative; display: flex; height: 34vh; padding: 0 4px 4px; touch-action: none; background: #000; }
+  #piano button { font: inherit; border: 0; cursor: pointer; touch-action: none; }
+  .white { flex: 1; margin: 0 1px; background: #fff; color: #111; border-radius: 0 0 10px 10px; display: flex; flex-direction: column; justify-content: flex-end; align-items: center; padding-bottom: 10px; border-bottom: 10px solid var(--c) !important; }
+  .white b { font-size: clamp(22px, 4vw, 40px); }
+  .white kbd { font: 700 15px system-ui; border: 2px solid #999; border-radius: 5px; padding: 1px 8px; color: #555; }
+  .black { position: absolute; top: 0; width: 6.5%; height: 55%; background: #16161c; border-radius: 0 0 6px 6px; z-index: 1; }
+  .white.next { background: var(--c); box-shadow: 0 0 26px var(--c); }
+  #piano .down { filter: brightness(.72); transform: translateY(3px); }
+  #piano .wrong { background: #ff2d2d; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Stereo Madness Piano</h1>
+  <div class="row" id="stages" role="group" aria-label="Part of the song"></div>
+  <div class="row" id="modes" role="group" aria-label="How to play"></div>
+</header>
+<div id="tip"></div>
+<main>
+  <canvas id="view"></canvas>
+  <div id="overlay">
+    <h2 id="msg">Hop the cube by playing the song!</h2>
+    <p id="sub">Play each note when the cube lands on its pillar.<br>Use number keys 1–9, or tap the piano.</p>
+    <button id="go">▶ Start</button>
+  </div>
+</main>
+<div id="piano"></div>
+
+<script src="game.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const NAMES = ['', 'F', 'G', 'A', 'B', 'C', 'D', 'E', 'F', 'G'];
+const MIDI = [0, 65, 67, 69, 71, 72, 74, 76, 77, 79];
+const COLOR = { C: '#ff5a5a', D: '#ff9f2e', E: '#ffe14a', F: '#5be05b', G: '#3fdcf0', A: '#6f9bff', B: '#d07bff' };
+
+// ---------- sound ----------
+let audio;
+function tone(type, freq, gain, length, endFreq) {
+  audio ??= new AudioContext();
+  if (audio.state === 'suspended') audio.resume();
+  const t = audio.currentTime, osc = audio.createOscillator(), amp = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t);
+  if (endFreq) osc.frequency.exponentialRampToValueAtTime(endFreq, t + length);
+  amp.gain.setValueAtTime(gain, t);
+  amp.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(amp).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+const hz = midi => 440 * 2 ** ((midi - 69) / 12);
+function lead(midi) {
+  tone('triangle', hz(midi), 0.3, 0.6);
+  tone('square', hz(midi), 0.06, 0.25);
+}
+// shortcut: started from the frame loop (up to 16 ms late), schedule ahead on the audio clock if it sounds loose
+function backing(i) {
+  if (i % 2 === 0) tone('sine', 150, 0.4, 0.12, 40);
+  if (i < 0) return;
+  const root = [48, 43, 45, 41][Math.floor(i / 8) % 4]; // C G Am F
+  const jump = { 0: 0, 2: 7, 5: 0, 6: 7 }[i % 8];
+  if (jump !== undefined) tone('sawtooth', hz(root + jump), 0.09, 0.22);
+}
+
+// ---------- piano ----------
+const whites = [];
+for (let key = 1; key <= 9; key++) {
+  const b = document.createElement('button');
+  b.className = 'white';
+  b.style.setProperty('--c', COLOR[NAMES[key]]);
+  b.innerHTML = `<b>${NAMES[key]}</b><kbd>${key}</kbd>`;
+  b.onpointerdown = () => play(key, MIDI[key], b);
+  whites[key] = b;
+  $('piano').append(b);
+  if (MIDI[key + 1] - MIDI[key] === 2) {
+    const black = document.createElement('button');
+    black.className = 'black';
+    black.ariaLabel = NAMES[key] + ' sharp';
+    black.style.left = `${(key / 9) * 100 - 3.25}%`;
+    black.onpointerdown = () => play(0, MIDI[key] + 1, black);
+    $('piano').append(black);
+  }
+}
+function flash(el, cls) {
+  el.classList.add(cls);
+  setTimeout(() => el.classList.remove(cls), 130);
+}
+function play(key, midi, el) {
+  lead(midi);
+  flash(el, 'down');
+  if (game && press(game, key) === 'wrong') flash(el, 'wrong');
+}
+addEventListener('keydown', e => {
+  const key = Number(/^(?:Digit|Numpad)([1-9])$/.exec(e.code)?.[1]);
+  if (key && !e.repeat && !e.ctrlKey && !e.altKey && !e.metaKey) play(key, MIDI[key], whites[key]);
+});
+
+// ---------- menu ----------
+let game, stage = 0, mode = 0;
+function start(s, m) {
+  stage = s; mode = m;
+  game = newGame(STAGES[s], MODES[m]);
+  $('overlay').hidden = true;
+  showMenu();
+}
+function showMenu() {
+  [...$('stages').children].forEach((b, i) => b.ariaPressed = i === stage);
+  [...$('modes').children].forEach((b, i) => b.ariaPressed = i === mode);
+  $('tip').textContent = '💡 ' + STAGES[stage].tip;
+}
+function addButtons(id, items, onPick) {
+  items.forEach((item, i) => {
+    const b = document.createElement('button');
+    b.textContent = item.name;
+    b.onclick = () => { b.blur(); onPick(i); };
+    $(id).append(b);
+  });
+}
+addButtons('stages', STAGES, i => start(i, 0));
+addButtons('modes', MODES, i => start(stage, i));
+showMenu();
+$('go').onclick = () => start(stage, mode);
+
+function win() {
+  const tries = game.attempt;
+  const lastMode = mode === MODES.length - 1, allDone = lastMode && stage === STAGES.length - 1;
+  $('msg').textContent = allDone ? '🏆 You can play Stereo Madness!' : MODES[mode].auto ? 'Now you try!' : 'Level complete!';
+  $('sub').textContent = MODES[mode].auto || MODES[mode].waits ? '' : tries === 1 ? '⭐ No crashes! Perfect run!' : `Attempts: ${tries}`;
+  if (allDone) { mode = 0; stage = 0; } else if (lastMode) { mode = 0; stage++; } else mode++;
+  $('go').textContent = allDone ? '↻ Play again' : `▶ ${lastMode ? STAGES[stage].name : MODES[mode].name}`;
+  $('overlay').hidden = false;
+}
+
+// ---------- drawing ----------
+const ctx = $('view').getContext('2d');
+const STEP = 110, PILLAR = 78, CUBE = 44;
+function draw() {
+  const c = $('view'), W = c.clientWidth, H = c.clientHeight, dpr = devicePixelRatio;
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const pos = game ? game.pos : 0, notes = game ? game.notes : [5];
+  const ground = H - 24, cubeX = Math.min(W * 0.25, 260);
+
+  const hue = 225 + 50 * Math.sin(pos / 20), sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, `hsl(${hue} 85% 32%)`);
+  sky.addColorStop(1, `hsl(${hue} 85% 50%)`);
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#0002';
+  ctx.lineWidth = 4;
+  for (let x = -(((pos * 25) % 160) + 160) % 160; x < W; x += 160) for (let y = 10; y < H; y += 160) ctx.strokeRect(x, y, 146, 146);
+
+  // pillar height follows pitch, so the level is also a picture of the melody
+  const noteAt = i => notes[Math.max(0, Math.min(notes.length - 1, i))];
+  const rise = (ground - CUBE - 100) / 8;
+  const top = i => ground - 34 - (noteAt(i) - 1) * rise;
+  const x = i => cubeX + (i - pos) * STEP;
+
+  ctx.textAlign = 'center';
+  for (let i = Math.floor(pos - cubeX / STEP) - 1; x(i) < W + STEP; i++) {
+    const y = top(i), left = x(i) - PILLAR / 2;
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.moveTo(x(i) + STEP / 2 - 15, ground); ctx.lineTo(x(i) + STEP / 2, ground - 30); ctx.lineTo(x(i) + STEP / 2 + 15, ground);
+    ctx.fill();
+    if (!game || i < 0 || i >= notes.length) { // runway before and after the song
+      ctx.fillStyle = '#0009';
+      ctx.fillRect(left, y, STEP + 1, ground - y);
+      continue;
+    }
+    const done = i < game.next, color = COLOR[NAMES[notes[i]]];
+    ctx.fillStyle = done ? color : '#0b0f2ee0';
+    ctx.fillRect(left, y, PILLAR, ground - y);
+    ctx.strokeStyle = i === game.next ? '#fff' : color;
+    ctx.lineWidth = i === game.next ? 6 : 3;
+    ctx.strokeRect(left, y, PILLAR, ground - y);
+    ctx.fillStyle = done ? '#0b0f2e' : color;
+    ctx.font = '800 26px system-ui';
+    ctx.fillText(NAMES[notes[i]], x(i), y + 29);
+  }
+  ctx.fillStyle = '#060b33';
+  ctx.fillRect(0, ground, W, H - ground);
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(0, ground, W, 2);
+  if (!game) return;
+
+  const i = Math.floor(pos), f = pos - i, hop = i >= 0 && i < notes.length - 1;
+  const cy = top(i) + (top(i + 1) - top(i)) * f - (hop ? 4 * 46 * f * (1 - f) : 0) - CUBE / 2;
+  ctx.save();
+  ctx.translate(cubeX, cy);
+  if (game.state === 'crash') {
+    const boom = 1 - game.crashLeft / 0.8;
+    ctx.globalAlpha = 1 - boom;
+    ctx.fillStyle = '#8dff3a';
+    for (let k = 0; k < 12; k++) ctx.fillRect(Math.cos(k * 0.52) * boom * 130 - 7, Math.sin(k * 0.52) * boom * 130 - 7, 14, 14);
+  } else {
+    if (hop) ctx.rotate(f * Math.PI / 2);
+    ctx.fillStyle = '#8dff3a';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 4;
+    ctx.fillRect(-CUBE / 2, -CUBE / 2, CUBE, CUBE);
+    ctx.strokeRect(-CUBE / 2, -CUBE / 2, CUBE, CUBE);
+    ctx.fillStyle = '#2ee6ff';
+    for (const [a, b, w, h] of [[-13, -11, 9, 9], [4, -11, 9, 9], [-13, 5, 26, 8]]) { ctx.fillRect(a, b, w, h); ctx.lineWidth = 2; ctx.strokeRect(a, b, w, h); }
+  }
+  ctx.restore();
+
+  ctx.fillStyle = '#fff';
+  ctx.font = '800 20px system-ui';
+  ctx.textAlign = 'left';
+  const pct = Math.round(100 * game.next / notes.length);
+  ctx.fillText(game.mode.auto ? 'Watch and listen' : game.mode.waits ? `Take your time   ${pct}%` : `Attempt ${game.attempt}   ${pct}%`, 14, 28);
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); // a hidden tab pauses the game instead of crashing the cube
+  last = now;
+  if (game) {
+    const before = { pos: game.pos, next: game.next, state: game.state };
+    tick(game, dt);
+    if (before.state === 'play') {
+      if (game.mode.auto) for (let i = before.next; i < game.next; i++) { lead(MIDI[game.notes[i]]); flash(whites[game.notes[i]], 'down'); }
+      if (!game.mode.waits) for (let i = Math.ceil(before.pos); i < game.pos; i++) backing(i);
+      if (game.state === 'crash') tone('sawtooth', 200, 0.2, 0.4, 40);
+      if (game.state === 'win') win();
+    }
+  }
+  const hint = game?.state === 'play' ? game.notes[game.next] : 0;
+  for (let k = 1; k <= 9; k++) whites[k].classList.toggle('next', k === hint);
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
